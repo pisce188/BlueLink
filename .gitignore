@@ -1,0 +1,21 @@
+# Rust
+src-tauri/target/
+**/*.rs.bk
+
+# Tauri 生成物
+src-tauri/gen/
+src-tauri/.tauri/
+
+# 依赖与构建
+node_modules/
+dist/
+.pnpm-store/
+
+# 系统
+.DS_Store
+Thumbs.db
+
+# 编辑器
+.vscode/
+.idea/
+*.swp

@@ -1,0 +1,315 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>BlueLink</title>
+<link rel="icon" href="favicon.ico" />
+<link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+
+<!-- ========== 连接视图 ========== -->
+<section class="view view-connect" id="viewConnect">
+  <div class="connect-card">
+    <div class="connect-head">
+      <div class="logo"><span class="logo-dot"></span>BlueLink</div>
+      <p class="connect-sub">蓝牙直连 · 无需网络 · 点对点传输</p>
+    </div>
+
+    <div class="connect-body">
+      <div class="field">
+        <input type="text" id="nicknameInput" maxlength="24" placeholder="你的昵称" />
+      </div>
+
+      <div class="connect-actions">
+        <button class="btn primary" id="btnScan">扫描附近设备</button>
+        <button class="btn" id="btnListen">等待对方连接</button>
+      </div>
+
+      <div class="device-panel">
+        <div class="device-head">
+          <span id="devicePanelTitle">附近设备</span>
+          <span class="spinner hidden" id="scanSpinner"></span>
+        </div>
+        <div class="device-list" id="deviceList">
+          <div class="empty">点击「扫描附近设备」查找已配对的蓝牙设备</div>
+        </div>
+      </div>
+
+      <p class="tip" id="connectTip">首次使用请先在系统设置中完成蓝牙配对，BlueLink 只连接已配对的设备。</p>
+    </div>
+  </div>
+</section>
+
+<!-- ========== 聊天视图 ========== -->
+<section class="view view-chat hidden" id="viewChat">
+  <aside class="rail">
+    <div class="rail-brand"><span class="logo-dot"></span><span>BlueLink</span></div>
+
+    <nav class="rail-nav">
+      <button class="rail-item active" data-page="chat"><span class="rail-ico"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2.5 3.5h11v7h-6l-3 2.5v-2.5h-2z"/></svg></span><span>聊天室</span></button>
+      <button class="rail-item" data-page="xfer"><span class="rail-ico"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M3 4.2h10M3 8h10M3 11.8h10"/></svg></span><span>传输队列</span><span class="count" id="railCount">0</span></button>
+      <button class="rail-item" data-page="sync"><span class="rail-ico"><svg viewBox="0 0 16 16" aria-hidden="true"><rect x="1.6" y="3.2" width="5.2" height="6" rx="1"/><rect x="9.2" y="3.2" width="5.2" height="6" rx="1"/><path d="M6.8 6.2h2.4"/></svg></span><span>输入同步</span></button>
+      <button class="rail-item" data-page="proxy"><span class="rail-ico"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="5.6"/><path d="M2.4 8h11.2M8 2.4c1.7 1.7 1.7 9.5 0 11.2M8 2.4c-1.7 1.7-1.7 9.5 0 11.2"/></svg></span><span>代理配置</span></button>
+      <button class="rail-item" data-page="settings"><span class="rail-ico"><svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 1.8v1.6M8 12.6v1.6M1.8 8h1.6M12.6 8h1.6M3.6 3.6l1.1 1.1M11.3 11.3l1.1 1.1M12.4 3.6l-1.1 1.1M4.7 11.3l-1.1 1.1"/></svg></span><span>设置</span></button>
+    </nav>
+
+    <div class="rail-foot">
+      <div class="peer-mini">
+        <div class="avatar" id="peerAvatar">?</div>
+        <div class="peer-meta">
+          <div class="peer-name" id="peerName">未连接</div>
+          <div class="peer-status" id="peerStatus">—</div>
+        </div>
+      </div>
+      <button class="btn ghost danger" id="btnDisconnect">断开连接</button>
+    </div>
+  </aside>
+
+  <div class="pages">
+    <!-- 聊天室 -->
+    <section class="page" data-page="chat">
+      <header class="topbar">
+        <div class="topbar-title">
+          <h1 id="topPeerName">未连接</h1>
+          <span class="dot-live" id="liveDot"></span>
+        </div>
+        <div class="spacer"></div>
+        <button class="icon-btn" id="btnClear" title="清空当前会话">清空</button>
+      </header>
+
+      <div class="feed" id="feed"></div>
+
+      <footer class="composer">
+        <div class="drop-hint hidden" id="dropHint">松开以发送文件</div>
+        <div class="composer-tools">
+          <button class="tool" id="btnPickFile" title="发送文件">📎 文件</button>
+          <button class="tool" id="btnPickImage" title="发送图片或视频">🖼 图片 / 视频</button>
+          <span class="spacer"></span>
+          <span class="char-count" id="charCount"></span>
+        </div>
+        <div class="composer-input">
+          <textarea id="msgInput" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行；可直接拖入文件"></textarea>
+          <button class="btn primary send" id="btnSend" disabled>发送</button>
+        </div>
+      </footer>
+    </section>
+
+    <!-- 传输队列 -->
+    <section class="page hidden" data-page="xfer">
+      <header class="topbar">
+        <h1>传输队列</h1>
+        <div class="spacer"></div>
+        <button class="icon-btn" id="btnClearDone">清除已完成</button>
+      </header>
+      <div class="page-body">
+        <div class="xfer-list full" id="xferListPage">
+          <div class="empty">暂无传输任务</div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 输入同步 -->
+    <section class="page hidden" data-page="sync">
+      <header class="topbar">
+        <h1>输入同步</h1>
+        <div class="spacer"></div>
+        <span class="badge" id="syncState">未启用</span>
+      </header>
+      <div class="page-body">
+        <div class="card">
+          <div class="card-row">
+            <div class="card-text">
+              <div class="card-title">启用鼠标键盘同步</div>
+              <div class="card-sub">两台电脑互相接管鼠标、键盘与剪贴板，谁把鼠标推到对方那一侧，谁就先交出去。</div>
+            </div>
+            <span class="switch" id="syncSwitch" role="switch" aria-checked="false" tabindex="0"></span>
+          </div>
+          <p class="card-sub sync-bidir">双向同步：两台电脑会互相接管。鼠标滑向对方所在的一侧就交出去，滑回本机屏幕边缘就收回来；键盘与剪贴板两个方向同时生效。</p>
+        </div>
+
+        <div class="card">
+          <div class="card-title">两台设备的相对位置</div>
+          <div class="card-sub">决定鼠标从哪一侧滑出本机屏幕进入对方屏幕。</div>
+          <div class="layout-picker" id="layoutPicker">
+            <div class="lp-cell" data-side="left">对方在左</div>
+            <div class="lp-cell" data-side="top">对方在上</div>
+            <div class="lp-cell me">本机</div>
+            <div class="lp-cell" data-side="bottom">对方在下</div>
+            <div class="lp-cell" data-side="right">对方在右</div>
+          </div>
+          <p class="card-sub" id="layoutHint">当前：对方在本机右侧</p>
+        </div>
+
+        <div class="card">
+          <div class="card-title">权限与快捷键</div>
+          <ul class="tips">
+            <li>macOS：在「系统设置 → 隐私与安全性 → 辅助功能」与「输入监控」中勾选 BlueLink，然后重启应用。</li>
+            <li>Windows：一般无需额外授权；若安全软件拦截模拟输入，需要放行。</li>
+            <li>紧急停止：连续按 Esc 三次，立即收回光标并停止同步。</li>
+            <li>剪贴板：开启同步后双向同步，任一侧复制的文本在另一侧可直接粘贴。</li>
+          </ul>
+        </div>
+
+        <p class="sync-hint hidden" id="syncHint"></p>
+      </div>
+    </section>
+
+    <!-- 代理配置 -->
+    <section class="page hidden" data-page="proxy">
+      <header class="topbar">
+        <h1>代理配置</h1>
+        <div class="spacer"></div>
+        <span class="badge" id="proxyPortBadge">未监听</span>
+      </header>
+      <div class="page-body">
+        <div class="card">
+          <div class="card-title">入口端口</div>
+          <div class="card-sub">把浏览器的 HTTP 代理指向下面任一地址，请求就会经蓝牙送到对端，由对端出网。默认 18080 直接走对端网络，两台机器的 18080 互为出口。</div>
+          <div class="proxy-list" id="listenerList">
+            <div class="empty">还没有入口端口</div>
+          </div>
+          <button class="btn" id="btnAddListener">新增端口</button>
+        </div>
+
+        <div class="card hidden" id="listenerForm">
+          <div class="card-title" id="listenerFormTitle">新增入口端口</div>
+          <div class="form-item">
+            <label>本机端口</label>
+            <input type="number" id="lfPort" min="1024" max="65535" placeholder="18080" />
+          </div>
+          <div class="form-item">
+            <label>出口</label>
+            <select id="lfMode">
+              <option value="direct">经对方直连出网（用对方的网络）</option>
+              <option value="proxy">经对方指定代理出网</option>
+            </select>
+          </div>
+          <div class="form-item hidden" id="lfTargetWrap">
+            <label>对方的代理</label>
+            <select id="lfTarget"></select>
+          </div>
+          <div class="form-item">
+            <label>备注</label>
+            <input type="text" id="lfLabel" maxlength="40" placeholder="例如：走对方的 Clash" />
+          </div>
+          <div class="row">
+            <button class="btn primary" id="btnSaveListener">保存</button>
+            <button class="btn" id="btnCancelListener">取消</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-row">
+            <div class="card-text">
+              <div class="card-title">本机代理</div>
+              <div class="card-sub">这些是本机自己的代理，供对方的端口绑定使用。关掉开关后，对方发来的借用请求一律拒绝。</div>
+            </div>
+            <span class="switch" id="proxyEnabled" role="switch" aria-checked="false" tabindex="0"></span>
+          </div>
+          <div class="proxy-list" id="proxyMine">
+            <div class="empty">还没有代理配置</div>
+          </div>
+          <button class="btn" id="btnAddProxy">新增代理</button>
+        </div>
+
+        <div class="card hidden" id="proxyForm">
+          <div class="card-title" id="proxyFormTitle">新增代理</div>
+          <div class="form-item">
+            <label>说明</label>
+            <input type="text" id="pfLabel" maxlength="40" placeholder="例如：公司 HTTP 代理" />
+          </div>
+          <div class="form-item">
+            <label>类型</label>
+            <select id="pfKind">
+              <option value="http">HTTP</option>
+              <option value="https">HTTPS</option>
+              <option value="socks4">SOCKS4</option>
+              <option value="socks5">SOCKS5</option>
+            </select>
+          </div>
+          <div class="form-item">
+            <label>地址</label>
+            <input type="text" id="pfHost" placeholder="127.0.0.1" />
+          </div>
+          <div class="form-item">
+            <label>端口</label>
+            <input type="number" id="pfPort" min="1" max="65535" placeholder="7890" />
+          </div>
+          <div class="row">
+            <button class="btn primary" id="btnSaveProxy">保存</button>
+            <button class="btn" id="btnCancelProxy">取消</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">对方代理</div>
+          <div class="card-sub" id="proxyPeerHint">对方还没有同步代理配置。</div>
+          <div class="proxy-list" id="proxyPeer">
+            <div class="empty">未连接</div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">说明</div>
+          <ul class="tips">
+            <li>入口端口是「进本机、从对方出」；默认 18080 不指定代理，直接用对端的网络。</li>
+            <li>绑定「对方的某条代理」时，对方需要在它的「本机代理」里保留该条目并开着开关。</li>
+            <li>支持 HTTP / HTTPS / SOCKS4 / SOCKS5 四种上游代理；HTTP 与 HTTPS 都按 CONNECT 隧道处理。</li>
+            <li>代理流量和聊天共用一条蓝牙链路，传大文件时会互相挤占带宽。</li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <!-- 设置 -->
+    <section class="page hidden" data-page="settings">
+      <header class="topbar">
+        <h1>设置</h1>
+      </header>
+      <div class="page-body">
+        <div class="card">
+          <div class="form-item">
+            <label>昵称</label>
+            <input type="text" id="setNickname" maxlength="24" />
+          </div>
+          <div class="form-item">
+            <label>文件保存目录</label>
+            <div class="row">
+              <input type="text" id="setDownloadDir" readonly />
+              <button class="btn" id="btnPickDir">选择</button>
+            </div>
+          </div>
+          <div class="form-item">
+            <label>运行日志</label>
+            <div class="row">
+              <input type="text" id="logPath" readonly />
+              <button class="btn" id="btnOpenLog">打开</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">本机信息</div>
+          <div class="self-card">
+            <div class="self-row"><span>昵称</span><b id="selfNick">—</b></div>
+            <div class="self-row"><span>平台</span><b id="selfPlatform">—</b></div>
+            <div class="self-row"><span>协议</span><b>v1 · RFCOMM 12</b></div>
+            <div class="self-row"><span>版本</span><b>0.1.0</b></div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+</section>
+
+<!-- 隐藏的文件选择器 -->
+<input type="file" id="filePicker" multiple hidden />
+<input type="file" id="imagePicker" accept="image/*,video/*" multiple hidden />
+
+<div class="toasts" id="toasts"></div>
+
+<script src="./app.js"></script>
+</body>
+</html>
