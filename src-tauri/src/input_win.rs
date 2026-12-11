@@ -4,16 +4,17 @@ use std::mem::zeroed;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId, SetForegroundWindow,
+    WindowFromPoint,
+};
+use windows_sys::Win32::System::Threading::GetCurrentProcessId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEINPUT, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL,
 };
-use windows_sys::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
-};
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetSystemMetrics, SetWindowsHookExW,
     ShowCursor, TranslateMessage, KBDLLHOOKSTRUCT, MSLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL, WH_MOUSE_LL,
@@ -30,6 +31,51 @@ static CENTER_Y: AtomicI32 = AtomicI32::new(0);
 static HOOKS_READY: AtomicBool = AtomicBool::new(false);
 static KEYS_FORWARDED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CURSOR_HIDDEN: AtomicBool = AtomicBool::new(false);
+/// 光标回中节的节流：高采样率鼠标每秒上千次移动，每次都 SendInput 会把
+/// 钩子线程压满，低层钩子一旦回调超时就会被系统悄悄摘掉（键盘跟着失灵）。
+static LAST_WARP_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static KEY_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static KEY_INJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static KEY_NOT_OUTBOUND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static KEY_NOT_CAPTURED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static INJECT_KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static LAST_FOCUS_LOG_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 注入键盘前调用：如果前台是本端窗口，把焦点交给「光标下面那个窗口」。
+///
+/// 注入的按键只会进前台窗口。被控制时本端的 BlueLink 可能正占着前台，
+/// 这时按键就全打进自己的聊天室了。这里只在「真的要打字」时把焦点
+/// 让给光标下的应用，鼠标移动不做任何切换 —— 否则窗口会被反复抢焦点。
+unsafe fn focus_window_under_cursor() -> bool {
+    let mut pt = POINT { x: 0, y: 0 };
+    if GetCursorPos(&mut pt) == 0 {
+        return false;
+    }
+    let target = WindowFromPoint(pt);
+    if target.is_null() {
+        return false;
+    }
+    let fg = GetForegroundWindow();
+    if target == fg {
+        return false;
+    }
+    let mut pid: u32 = 0;
+    GetWindowThreadProcessId(target, &mut pid);
+    if pid == 0 || pid == GetCurrentProcessId() {
+        return false;
+    }
+    if SetForegroundWindow(target) == 0 {
+        return false;
+    }
+    // 前台切换要一点时间才生效，等一拍再注入，否则第一下还会打进旧窗口。
+    std::thread::sleep(std::time::Duration::from_millis(35));
+    let now = crate::session::unix_ms();
+    if now.saturating_sub(LAST_FOCUS_LOG_MS.load(Ordering::Relaxed)) > 2000 {
+        LAST_FOCUS_LOG_MS.store(now, Ordering::Relaxed);
+        crate::logln!("[input] 按键注入前把前台交给光标下的窗口");
+    }
+    true
+}
 
 /// 注入事件的 `dwExtraInfo` 标记：采集层看到它就放行，避免把对端事件再发回去。
 const MARK_INJECT: usize = 0xB1_1E_0001;
@@ -61,6 +107,21 @@ fn at_edge(x: i32, y: i32) -> bool {
         "bottom" => y >= h - 2 && y >= py,
         _ => x >= w - 2 && x >= px,
     }
+}
+
+/// 当前前台窗口的标题。注入的键盘只会进前台窗口，
+/// 这个值能直接说明「按键最后进了哪个应用」。
+unsafe fn foreground_title() -> String {
+    let h = GetForegroundWindow();
+    if h.is_null() {
+        return String::new();
+    }
+    let mut buf = [0u16; 256];
+    let n = GetWindowTextW(h, buf.as_mut_ptr(), 256);
+    if n <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..n as usize])
 }
 
 fn emit(ev: InputEvent) {
@@ -134,8 +195,14 @@ unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) 
             let (cx, cy) = (CENTER_X.load(Ordering::Relaxed), CENTER_Y.load(Ordering::Relaxed));
             let dx = info.pt.x - cx;
             let dy = info.pt.y - cy;
-            // 先让光标回到中心，再算这一帧的位移：光标永远在中心附近，不会顶到边界。
-            warp_to_center();
+            // 先把光标搬回中心，再算这一帧的位移：光标永远在中心附近，不会顶到边界。
+            // 但不用每次移动都搬——8ms 内的多次移动累积成一次，位移仍然准确，
+            // 钩子线程的压力却降到原来的八分之一。
+            let now = crate::session::unix_ms();
+            if now.saturating_sub(LAST_WARP_MS.load(Ordering::Relaxed)) >= 8 {
+                LAST_WARP_MS.store(now, Ordering::Relaxed);
+                warp_to_center();
+            }
             LAST_X.store(cx, Ordering::Relaxed);
             LAST_Y.store(cy, Ordering::Relaxed);
             if dx != 0 || dy != 0 {
@@ -186,12 +253,15 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     if code < 0 {
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     }
+    KEY_CALLS.fetch_add(1, Ordering::Relaxed);
     let info = &*(lparam as *const KBDLLHOOKSTRUCT);
     // 注入进来的按键（对端控制本机时）放行给系统，不采集，避免回环。
     if info.flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED) != 0 {
+        KEY_INJECTED.fetch_add(1, Ordering::Relaxed);
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     }
     if !is_outbound() {
+        KEY_NOT_OUTBOUND.fetch_add(1, Ordering::Relaxed);
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     }
     let w = wparam as u32;
@@ -200,6 +270,7 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     }
     if !is_captured() {
+        KEY_NOT_CAPTURED.fetch_add(1, Ordering::Relaxed);
         return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
     }
     let vk = info.vkCode as u16;
@@ -212,10 +283,8 @@ unsafe extern "system" fn key_proc(code: i32, wparam: WPARAM, lparam: LPARAM) ->
     }
     let mac = win_vk_to_mac(vk);
     emit(InputEvent { kind: KIND_KEY.into(), code: Some(mac), down: Some(down), flags: Some(modifier_flags()), ..Default::default() });
-    let n = KEYS_FORWARDED.fetch_add(1, Ordering::Relaxed) + 1;
-    if n % 20 == 1 {
-        crate::logln!("[input] keys forwarded={n} last vk={vk:#x} -> mac={mac}");
-    }
+    // 钩子回调里不要写文件：低层钩子有 300ms 超时，超时会被系统静默摘掉。
+    KEYS_FORWARDED.fetch_add(1, Ordering::Relaxed);
     1
 }
 
@@ -312,22 +381,66 @@ pub fn spawn_capture() {
     if HOOKS_READY.swap(true, Ordering::SeqCst) {
         return;
     }
+    let (w, h) = local_screen();
+    super::set_local_screen(w, h);
+    crate::logln!("[input] display {w}x{h}");
+
+    // 鼠标和键盘各用一个线程、各跑一个消息循环。
+    // 放在同一个线程里的话，高采样率鼠标的每一次移动都会挤占键盘钩子的
+    // 回调时机；低级钩子回调一旦超过系统超时（默认 300ms）就会被静默摘掉。
     std::thread::spawn(|| unsafe {
-        let (w, h) = local_screen();
-        super::set_local_screen(w, h);
-        crate::logln!("[input] display {w}x{h}");
-        let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), std::ptr::null_mut(), 0);
-        let key_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), std::ptr::null_mut(), 0);
-        crate::logln!("[input] hooks mouse={:?} key={:?}", mouse_hook, key_hook);
-        if !mouse_hook.is_null() && !key_hook.is_null() {
-            super::capture_ready();
-        } else {
+        let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), std::ptr::null_mut(), 0);
+        crate::logln!("[input] mouse hook={hook:?}");
+        if hook.is_null() {
             super::capture_failed();
+            return;
+        }
+        super::capture_ready();
+        let mut msg: MSG = zeroed();
+        while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+
+    std::thread::spawn(|| unsafe {
+        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(key_proc), std::ptr::null_mut(), 0);
+        crate::logln!("[input] key hook={hook:?}");
+        if hook.is_null() {
+            return;
         }
         let mut msg: MSG = zeroed();
         while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+    });
+
+    // 诊断计数：只在数值变化时写一行，避免在钩子里做文件 IO。
+    std::thread::spawn(|| {
+        let mut last = (u64::MAX, 0, 0, 0, 0);
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let cur = (
+                KEY_CALLS.load(Ordering::Relaxed),
+                KEY_INJECTED.load(Ordering::Relaxed),
+                KEY_NOT_OUTBOUND.load(Ordering::Relaxed),
+                KEY_NOT_CAPTURED.load(Ordering::Relaxed),
+                KEYS_FORWARDED.load(Ordering::Relaxed),
+            );
+            if cur != last {
+                last = cur;
+                let title = unsafe { foreground_title() };
+                crate::logln!(
+                    "[input] keys calls={} injected={} not-outbound={} not-captured={} forwarded={}",
+                    cur.0, cur.1, cur.2, cur.3, cur.4
+                );
+                crate::logln!(
+                    "[input] injected keys={} foreground={:?}",
+                    INJECT_KEYS.load(Ordering::Relaxed),
+                    title
+                );
+            }
         }
     });
 }
@@ -424,6 +537,9 @@ pub fn inject(ev: &InputEvent) {
             KIND_KEY => {
                 let mac = ev.code.unwrap_or(0);
                 let down = ev.down.unwrap_or(false);
+                if down {
+                    focus_window_under_cursor();
+                }
                 let vk = mac_to_win_vk(mac);
                 if vk == 0 {
                     return;
@@ -439,6 +555,7 @@ pub fn inject(ev: &InputEvent) {
                     },
                 };
                 SendInput(1, &inp, std::mem::size_of::<INPUT>() as i32);
+                INJECT_KEYS.fetch_add(1, Ordering::Relaxed);
                 let _ = KEYEVENTF_UNICODE;
                 let _ = KEYEVENTF_EXTENDEDKEY;
             }
@@ -534,32 +651,4 @@ fn mac_to_win_vk(mac: u16) -> u16 {
     }
 }
 
-const CF_UNICODETEXT: u32 = 13;
-const GMEM_MOVEABLE: u32 = 0x0002;
 
-pub fn clipboard_set(text: &str) {
-    unsafe {
-        if OpenClipboard(std::ptr::null_mut()) == 0 {
-            return;
-        }
-        EmptyClipboard();
-        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let bytes = utf16.len() * 2;
-        let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
-        if !h.is_null() {
-            let dst = GlobalLock(h);
-            if !dst.is_null() {
-                std::ptr::copy_nonoverlapping(utf16.as_ptr() as *const u8, dst as *mut u8, bytes);
-                GlobalUnlock(h);
-                SetClipboardData(CF_UNICODETEXT, h);
-            }
-        }
-        CloseClipboard();
-    }
-}
-
-#[allow(dead_code)]
-fn _unused() {
-    let _ = POINT { x: 0, y: 0 };
-    let _ = GetCursorPos;
-}

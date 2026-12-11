@@ -6,7 +6,12 @@
 
 use serde::{Deserialize, Serialize};
 
-pub const FILE_CHUNK_SIZE: usize = 64 * 1024;
+/// 文件分块大小。
+///
+/// 这个值直接决定「传输期间输入事件能多快插进来」：一个块要在蓝牙上占
+/// CHUNK_SIZE / 速率 秒，期间写线程无法被输入打断。64 KB 在 130 KB/s 下
+/// 是半秒，鼠标会明显卡顿；16 KB 约 120 ms，基本可接受。
+pub const FILE_CHUNK_SIZE: usize = 16 * 1024;
 pub const MAX_PAYLOAD: usize = 1024 * 1024; // 单帧上限 1 MiB，文件靠分块拼接，不限总大小
 
 #[repr(u8)]
@@ -31,6 +36,7 @@ pub enum FrameType {
     ProxyData = 0x51,
     ProxyClose = 0x52,
     ProxySync = 0x53,
+    LinkInfo = 0x54,
 }
 
 impl FrameType {
@@ -54,6 +60,7 @@ impl FrameType {
             0x51 => Self::ProxyData,
             0x52 => Self::ProxyClose,
             0x53 => Self::ProxySync,
+            0x54 => Self::LinkInfo,
             _ => return None,
         })
     }
@@ -317,6 +324,36 @@ pub fn decode_proxy_data(payload: &[u8]) -> Option<(String, &[u8])> {
 mod tests {
     use super::*;
 
+    /// 新增帧类型时最容易漏的就是 from_u8 —— 漏了以后对端会把它当成
+    /// 垃圾字节丢掉，表现成「UnknownType」，而且没有任何编译期提示。
+    #[test]
+    fn all_frame_types_from_u8() {
+        let all = [
+            FrameType::Hello,
+            FrameType::Text,
+            FrameType::FileOffer,
+            FrameType::FileAccept,
+            FrameType::FileChunk,
+            FrameType::FileAck,
+            FrameType::FileDone,
+            FrameType::FileCancel,
+            FrameType::FilePause,
+            FrameType::FileResume,
+            FrameType::InputEvent,
+            FrameType::InputCtrl,
+            FrameType::Ping,
+            FrameType::Pong,
+            FrameType::ProxyOpen,
+            FrameType::ProxyData,
+            FrameType::ProxyClose,
+            FrameType::ProxySync,
+            FrameType::LinkInfo,
+        ];
+        for k in all {
+            assert_eq!(FrameType::from_u8(k as u8), Some(k), "missing from_u8 for {k:?}");
+        }
+    }
+
     #[test]
     fn roundtrip_text_frame() {
         let f = Frame {
@@ -387,4 +424,17 @@ mod tests {
         assert_eq!(m2, meta);
         assert_eq!(d2, &data[..]);
     }
+}
+
+/// 链路信息：本机当前还连着几个别的蓝牙设备（鼠标/键盘/耳机）。
+///
+/// 两端各报一次，各自取最大值来算限速 —— 否则一端有蓝牙键鼠、
+/// 另一端没有，就会有一端按「无设备」全速发，把对端的键鼠挤掉。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LinkInfo {
+    pub others: u32,
+    /// 0 = 自动（按设备数推导）；1 = 不限速；>1 = 字节/秒。
+    /// 两端都给了具体值就取较小者，保证两边节奏一致。
+    #[serde(default)]
+    pub rate: u64,
 }

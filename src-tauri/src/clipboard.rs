@@ -99,8 +99,18 @@ mod imp {
     }
 
     pub fn read_text() -> Option<String> {
-        let bytes = read_bytes(CF_UNICODETEXT)?;
-        String::from_utf8(bytes).ok()
+        // GetClipboardData 必须在 OpenClipboard 之后调用，否则一律返回 NULL。
+        // 图片那条路径里有自己的一对开关，文本这里漏掉了，结果文本永远读成空。
+        unsafe {
+            if OpenClipboard(ptr::null_mut()) == 0 {
+                return None;
+            }
+            let out = read_bytes(CF_UNICODETEXT)
+                .and_then(|b| String::from_utf8(b).ok())
+                .filter(|s| !s.is_empty());
+            CloseClipboard();
+            out
+        }
     }
 
     pub fn write_text(s: &str) -> bool {

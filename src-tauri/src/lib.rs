@@ -270,7 +270,9 @@ async fn file_chunk(
         if backlog < 2 * 1024 * 1024 {
             break;
         }
-        if waited >= 6000 {
+        // 最多等 2 秒：背压是为了别把内存撑爆，不是为了死等。
+        // 等太久的话，对端点暂停/取消后这边还在原地干等，看起来像命令没生效。
+        if waited >= 200 {
             crate::logln!("file_chunk 等队列超时，积压 {backlog}B");
             break;
         }
@@ -311,7 +313,7 @@ async fn file_finish(state: State<'_, AppState>, xfer_id: String) -> Result<(), 
         if backlog < 128 * 1024 {
             break;
         }
-        if waited >= 12000 {
+        if waited >= 600 {
             crate::logln!("file_finish 等队列超时，积压 {backlog}B");
             break;
         }
@@ -324,6 +326,31 @@ async fn file_finish(state: State<'_, AppState>, xfer_id: String) -> Result<(), 
         &serde_json::json!({ "xfer_id": xfer_id }),
     )
     .map_err(|e| format!("结束传输失败：{e}"))
+}
+
+/// 手动设定大流量上限。0 = 交给自动检测，1 = 不限速，>1 = 字节/秒。
+/// 会把选择广播给对端，两端取较小者，保证节奏一致。
+#[tauri::command]
+async fn set_link_rate(
+    state: State<'_, AppState>,
+    rate: u64,
+) -> Result<serde_json::Value, String> {
+    let mut s = state.session.lock().map_err(|e| e.to_string())?;
+    s.own_rate = rate;
+    let (others, effective) = s.apply_rate();
+    let _ = s.send_json(
+        crate::protocol::FrameType::LinkInfo,
+        &crate::protocol::LinkInfo {
+            others: s.own_others,
+            rate,
+        },
+    );
+    logln!("[link] manual rate={rate} effective={effective}B/s");
+    Ok(serde_json::json!({
+        "others": others,
+        "rate": effective,
+        "own": rate,
+    }))
 }
 
 #[tauri::command]
@@ -594,6 +621,7 @@ pub fn run() {
             file_chunk,
             file_finish,
             cancel_transfer,
+            set_link_rate,
             read_clipboard_image,
             pause_transfer,
             set_input_sync,
@@ -669,6 +697,62 @@ pub fn run() {
                 }
             });
         }
+
+        // 带宽预算：同一个蓝牙控制器上，键鼠/耳机和我们的 RFCOMM 抢时隙。
+        // 每 5 秒看一眼还连着几个其它设备，据此给大流量设上限。
+        {
+            let sess = {
+                let st = handle.state::<AppState>();
+                st.session.clone()
+            };
+            let app2 = handle.clone();
+            std::thread::spawn(move || {
+                let mut last: usize = usize::MAX;
+                loop {
+                    let peer_addr = sess
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.peer.as_ref().map(|p| p.address.clone()));
+                    let others = match peer_addr.as_deref() {
+                        Some(a) => crate::transport::connected_others(a),
+                        None => 0,
+                    };
+                    // 每轮都广播，而不是「变了才发」：连接建立的那一刻
+                    // 检测结果往往还没出来（甚至是连接前算的 0），变了才发
+                    // 会让对端永远停在旧值上，限速就落不下去。
+                    if let Ok(mut s) = sess.lock() {
+                        s.own_others = others as u32;
+                        let (effective, rate) = s.apply_rate();
+                        if s.link.is_some() {
+                            let _ = s.send_json(
+                                crate::protocol::FrameType::LinkInfo,
+                                &crate::protocol::LinkInfo {
+                                    others: others as u32,
+                                    rate: s.own_rate,
+                                },
+                            );
+                        }
+                        let _ = app2.emit(
+                            "link-budget",
+                            serde_json::json!({ "others": effective, "rate": rate }),
+                        );
+                        if others != last {
+                            last = others;
+                            logln!(
+                                "[link] own={} peer={} -> limit {}B/s",
+                                others,
+                                s.peer_others,
+                                rate
+                            );
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                }
+            });
+        }
+
+        #[cfg(target_os = "macos")]
+        crate::input::spawn_inject_watch();
 
         proxy::hub().apply_listeners();
             }

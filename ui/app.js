@@ -17,7 +17,7 @@ if (localStorage.getItem("bl.dirVer") !== "2") {
 }
 
 const IS_TAURI = !!(TAURI && TAURI.core && TAURI.core.invoke);
-  const CHUNK_SIZE = 64 * 1024; // 与 Rust protocol::FILE_CHUNK_SIZE 保持一致
+  const CHUNK_SIZE = 16 * 1024; // 与 Rust protocol::FILE_CHUNK_SIZE 保持一致；越小输入越跟手
 
   // ============ 状态 ============
   const state = {
@@ -41,7 +41,8 @@ const IS_TAURI = !!(TAURI && TAURI.core && TAURI.core.invoke);
       listeners: [],
     },
     proxyEditing: null,      // 正在编辑的本机条目 {id,label,host,port,kind}
-    proxyError: "",          // 代理快照读取失败时的提示
+    proxyError: "",
+  linkRate: Number(localStorage.getItem("bl.linkRate") || 0),          // 代理快照读取失败时的提示
   };
 
   const sendQueue = [];     // 待发送（未连接时暂存）
@@ -404,11 +405,40 @@ const IS_TAURI = !!(TAURI && TAURI.core && TAURI.core.invoke);
     state.connected = true;
     state.peer = { name: peerName || "对端设备" };
     state.listening = false;
+    const lb = $("linkBudget");
+    if (lb) lb.textContent = "链路检测中…";
     $("scanSpinner").classList.add("hidden");
     showChat();
     sysNote("已与 " + state.peer.name + " 建立蓝牙连接");
+    // 把本机记着的限速档位推给后端（同时会广播给对端）。
+    invoke("set_link_rate", { rate: state.linkRate || 0 }).catch(() => {});
     flushQueue();
     toast("已连接", "ok");
+    // 连接建立后默认就把输入同步打开：这是用户明确要求的行为。
+    // 权限不足时 set_input_sync 会抛错，这里如实提示并把开关留在关闭状态。
+    autoEnableSync();
+  }
+
+  async function autoEnableSync() {
+    state.syncEnabled = false;
+    renderSync();
+    if (!IS_TAURI) {
+      state.syncEnabled = true;
+      renderSync();
+      return;
+    }
+    try {
+      await invoke("set_input_sync", {
+        enabled: true, direction: "both", side: state.layoutSide,
+      });
+      state.syncEnabled = true;
+      renderSync();
+      toast("输入同步已自动开启", "ok");
+    } catch (e) {
+      state.syncEnabled = false;
+      renderSync();
+      toast("输入同步未开启：" + (e && e.message ? e.message : e), "err");
+    }
   }
 
   function setNickname(v) {
@@ -664,7 +694,27 @@ const IS_TAURI = !!(TAURI && TAURI.core && TAURI.core.invoke);
     return b;
   }
 
+  // 传输中的进度事件每秒能来好几次，整列表重建会把按钮从 DOM 里换掉，
+  // 按下与松开之间目标一变，click 就不触发了（表现为「点了没反应」）。
+  // 这里把它节流到 10 Hz，配合 pointerdown 触发，基本不会再丢点击。
+  let renderTimer = null;
+  let renderAt = 0;
   function renderTransfers() {
+    const now = Date.now();
+    if (now - renderAt >= 100) {
+      renderAt = now;
+      renderTransfersNow();
+      return;
+    }
+    if (renderTimer) return;
+    renderTimer = setTimeout(() => {
+      renderTimer = null;
+      renderAt = Date.now();
+      renderTransfersNow();
+    }, 100);
+  }
+
+  function renderTransfersNow() {
     const items = [...state.transfers.values()];
     const list = $("xferListPage");
     $("railCount").textContent = String(items.length);
@@ -714,13 +764,18 @@ const IS_TAURI = !!(TAURI && TAURI.core && TAURI.core.invoke);
       const actions = document.createElement("div");
       actions.className = "xfer-actions";
       if (t.status === "传输中") {
-        actions.appendChild(actionBtn(t.id, "pause", t.paused ? "继续" : "暂停"));
-        actions.appendChild(actionBtn(t.id, "cancel", "取消", "danger"));
+        // 只有发送端能真正控制节奏：接收端的暂停/取消发不出有效的反向控制，
+        // 留着按钮只会让用户以为点了就能停，实际数据照收。
+        if (t.dir === "out") {
+          actions.appendChild(actionBtn(t.id, "pause", t.paused ? "继续" : "暂停"));
+          actions.appendChild(actionBtn(t.id, "cancel", "取消", "danger"));
+        }
       } else {
         actions.appendChild(actionBtn(t.id, "remove", "删除"));
       }
 
-      box.append(top, sub, bar, actions);
+      if (actions.childElementCount) box.append(top, sub, bar, actions);
+      else box.append(top, sub, bar);
       list.appendChild(box);
     }
   }
@@ -748,7 +803,11 @@ const IS_TAURI = !!(TAURI && TAURI.core && TAURI.core.invoke);
     t.remotePaused = false;
     renderTransfers();
     // 把暂停状态告诉对端，避免对端继续推块
-    try { await invoke("pause_transfer", { xferId: id, paused: t.paused }); } catch (e) { /* ignore */ }
+    try {
+      await invoke("pause_transfer", { xferId: id, paused: t.paused });
+    } catch (e) {
+      toast("暂停状态同步失败：" + (e && e.message ? e.message : e), "err");
+    }
   }
 
   function clearDone() {
@@ -1328,7 +1387,8 @@ const IS_TAURI = !!(TAURI && TAURI.core && TAURI.core.invoke);
       if (item) setPage(item.dataset.page);
     });
 
-    $("xferListPage").addEventListener("click", (e) => {
+    $("xferListPage").addEventListener("pointerdown", (e) => {
+      if (e.button !== 0) return;
       const btn = e.target.closest("[data-act]");
       if (!btn) return;
       const { act, id } = btn.dataset;
@@ -1337,6 +1397,27 @@ const IS_TAURI = !!(TAURI && TAURI.core && TAURI.core.invoke);
       else if (act === "remove") deleteTransfer(id);
     });
     $("btnClearDone").addEventListener("click", clearDone);
+
+  const rateMode = $("rateMode");
+  if (rateMode) {
+    rateMode.value = String(state.linkRate || 0);
+    rateMode.addEventListener("change", async () => {
+      const v = Number(rateMode.value) || 0;
+      state.linkRate = v;
+      localStorage.setItem("bl.linkRate", String(v));
+      try {
+        const r = await invoke("set_link_rate", { rate: v });
+        if (r && r.others !== undefined) {
+          $("linkBudget").textContent =
+            r.rate > 0
+              ? `限速 ${Math.round(r.rate / 1024)} KB/s`
+              : "不限速";
+        }
+      } catch (e) {
+        sysNote("设置限速失败：" + (e?.message || e));
+      }
+    });
+  }
 
     // ---- 代理 ----
     $("btnAddProxy").addEventListener("click", () => openProxyForm(null));
@@ -1494,6 +1575,8 @@ const IS_TAURI = !!(TAURI && TAURI.core && TAURI.core.invoke);
     await listen("peer-disconnected", () => {
       state.connected = false;
       state.syncEnabled = false;
+      const lb2 = $("linkBudget");
+      if (lb2) lb2.textContent = "未连接，暂不限速";
       state.peer = null;
       showConnect();
       sysNote("对方已断开连接");
@@ -1564,9 +1647,15 @@ const IS_TAURI = !!(TAURI && TAURI.core && TAURI.core.invoke);
     });
 
     // 对端取消：立刻停手并标记，避免继续推无用的块
+    const seenCancel = new Set();
     await listen("transfer-cancelled", (ev) => {
       const p = ev.payload || {};
-      const t = state.transfers.get(p.xferId);
+      const key = p.xferId || "";
+      const t = state.transfers.get(key);
+      // 同一笔传输只处理一次：对端取消后，队列里残留的块如果还引出取消帧，
+      // 以前会把提示刷满整屏。
+      if (key && seenCancel.has(key)) return;
+      if (key) seenCancel.add(key);
       if (t && t.status !== "完成") {
         t.status = "已取消";
         t.cancelled = true;
@@ -1577,6 +1666,32 @@ const IS_TAURI = !!(TAURI && TAURI.core && TAURI.core.invoke);
         return;
       }
       toast("对方取消了传输", "err");
+    });
+
+    await listen("link-budget", (ev) => {
+      const p = ev.payload || {};
+      const box = $("linkBudget");
+      if (!box) return;
+      const n = p.others || 0;
+      const rate = p.rate || 0;
+      const manual = state.linkRate || 0;
+      if (!state.connected) {
+        box.textContent = "未连接，暂不限速";
+      } else if (rate > 0) {
+        const why =
+          manual === 1
+            ? "已手动限制"
+            : n > 0
+              ? `检测到 ${n} 个其它蓝牙设备（键鼠/耳机）`
+              : "按对端条件限制";
+        box.textContent =
+          `${why}，大文件传输限制在 ${Math.round(rate / 1024)} KB/s，` +
+          `给键鼠让出带宽`;
+      } else {
+        box.textContent = manual === 1
+          ? "已关闭限速，传输会占满蓝牙带宽"
+          : "没有其它蓝牙设备占用，传输不限速";
+      }
     });
 
     await listen("proxy-peer-sync", (ev) => {

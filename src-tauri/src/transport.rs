@@ -88,3 +88,18 @@ impl Transport for NullTransport {
         "unknown"
     }
 }
+
+/// 系统当前连接着的其它蓝牙设备数量（不含对端）。
+/// 键鼠、耳机与我们的 RFCOMM 共享同一个蓝牙控制器，连着就得分走带宽。
+pub fn connected_others(exclude: &str) -> usize {
+    #[cfg(target_os = "windows")]
+    {
+        return crate::transport_win::connected_others(exclude);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        return crate::transport_mac::connected_others(exclude);
+    }
+    #[allow(unreachable_code)]
+    0
+}

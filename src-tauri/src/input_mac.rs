@@ -6,6 +6,9 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
+use objc2::msg_send;
+use objc2::runtime::{AnyClass, AnyObject};
+
 
 use super::{advance_remote, begin_capture, is_captured, is_outbound, set_local_screen, InputEvent, KIND_BUTTON, KIND_KEY, KIND_MOVE, KIND_WHEEL};
 
@@ -379,6 +382,9 @@ pub fn inject(ev: &InputEvent) {
                     CGEventPost(HID_TAP, e);
                     CFRelease(e);
                     KEY_INJECTED.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(mut slot) = LAST_FRONTMOST.lock() {
+                        *slot = frontmost_app();
+                    }
                 }
             }
             _ => {}
@@ -388,6 +394,61 @@ pub fn inject(ev: &InputEvent) {
 
 /// 统计注入过的按键数，方便在日志里确认键盘链路是否真的通了。
 static KEY_INJECTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 最近一次注入键盘时，系统最前面的应用名。
+static LAST_FRONTMOST: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+fn ns_string(s: *mut AnyObject) -> String {
+    unsafe {
+        if s.is_null() {
+            return String::new();
+        }
+        let c: *const std::ffi::c_char = msg_send![s, UTF8String];
+        if c.is_null() {
+            return String::new();
+        }
+        std::ffi::CStr::from_ptr(c).to_string_lossy().into_owned()
+    }
+}
+
+/// 当前最前面的应用名（注入的键盘只会进它）。
+unsafe fn frontmost_app() -> String {
+    let Some(ws_cls) = AnyClass::get(c"NSWorkspace") else {
+        return String::new();
+    };
+    let ws: *mut AnyObject = msg_send![ws_cls, sharedWorkspace];
+    if ws.is_null() {
+        return String::new();
+    }
+    let app: *mut AnyObject = msg_send![ws, frontmostApplication];
+    if app.is_null() {
+        return String::new();
+    }
+    let name: *mut AnyObject = msg_send![app, localizedName];
+    ns_string(name)
+}
+
+/// 每 5 秒把注入计数打印一次（只在变化时），用来判断键盘到底有没有送出去。
+pub fn spawn_inject_watch() {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(|| {
+        let mut last = u64::MAX;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(5));
+            let n = KEY_INJECTED.load(std::sync::atomic::Ordering::Relaxed);
+            if n != last {
+                last = n;
+                let f = LAST_FRONTMOST
+                    .lock()
+                    .map(|s| s.clone())
+                    .unwrap_or_default();
+                crate::logln!("[input] injected keys={n} frontmost={f:?}");
+            }
+        }
+    });
+}
 
 #[allow(dead_code)]
 pub fn key_injected() -> u64 {

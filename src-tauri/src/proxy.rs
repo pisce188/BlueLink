@@ -58,6 +58,9 @@ struct Stored {
     enabled: bool,
     #[serde(default)]
     listeners: Vec<Listener>,
+    /// 配置版本：2 起端口默认不监听，老配置读进来会被一次性关掉。
+    #[serde(default)]
+    v: u32,
 }
 
 /// 一个本地入口端口：把进来的请求经蓝牙送到对端，由对端出网。
@@ -94,7 +97,8 @@ fn default_listener() -> Listener {
         mode: "direct".into(),
         target: None,
         label: "经对方直连出网".into(),
-        enabled: true,
+        // 端口不默认监听：开着就对外提供了一个出口，用户明确点「启用」才绑。
+        enabled: false,
     }
 }
 
@@ -160,31 +164,58 @@ impl ProxyHub {
         }
         let stored = parsed
             .unwrap_or_else(|| Stored {
-                // 首次启动：预置一条指向本机 HTTP 代理的条目，
-                // 以及默认入口端口（经对方直连出网）。
-                entries: vec![ProxyEntry {
-                    id: "local-http".into(),
-                    label: "本机 HTTP 代理".into(),
-                    host: "127.0.0.1".into(),
-                    port: 7890,
-                    kind: "http".into(),
-                }],
-                enabled: true,
+                // 首次启动不预置任何上游代理：本机有没有 7890 是用户自己的事，
+                // 替他猜一个端口并标成「开启」只会造成误会。
+                entries: Vec::new(),
+                enabled: false,
                 listeners: vec![default_listener()],
+                v: 3,
             });
         let mut listeners = stored.listeners;
         if listeners.is_empty() {
             listeners.push(default_listener());
         }
+        let mut entries = stored.entries;
+        let mut enabled = stored.enabled;
+        if stored.v < 3 {
+            if stored.v < 2 {
+                for l in listeners.iter_mut() {
+                    l.enabled = false;
+                }
+            }
+            // 早期版本塞过一条从没被确认过的 127.0.0.1:7890。
+            // 只删「原封不动」的那条：用户改过地址/名字的保留。
+            let before = entries.len();
+            entries.retain(|e| {
+                !(e.id == "local-http"
+                    && e.host == "127.0.0.1"
+                    && e.port == 7890
+                    && e.label == "本机 HTTP 代理")
+            });
+            let dropped = before - entries.len();
+            enabled = false;
+            let migrated = Stored {
+                entries: entries.clone(),
+                enabled,
+                listeners: listeners.clone(),
+                v: 3,
+            };
+            if let Ok(txt) = serde_json::to_string_pretty(&migrated) {
+                let _ = std::fs::write(store_path(), txt);
+            }
+            crate::logln!(
+                "[proxy] 旧配置升级：移除 {dropped} 条预置代理，入口端口默认关闭、代理共享关闭"
+            );
+        }
         crate::logln!(
             "[proxy] 载入 {} 条本机代理、{} 个入口端口（enabled={}）",
-            stored.entries.len(),
+            entries.len(),
             listeners.len(),
-            stored.enabled
+            enabled
         );
         Self {
-            entries: Mutex::new(stored.entries),
-            enabled: AtomicBool::new(stored.enabled),
+            entries: Mutex::new(entries),
+            enabled: AtomicBool::new(enabled),
             listeners: Mutex::new(listeners),
             running: Mutex::new(HashMap::new()),
             states: Mutex::new(HashMap::new()),
@@ -481,6 +512,7 @@ impl ProxyHub {
             entries: self.entries(),
             enabled: self.is_enabled(),
             listeners: self.listeners(),
+            v: 2,
         };
         if let Ok(text) = serde_json::to_string_pretty(&st) {
             let _ = std::fs::write(store_path(), text);

@@ -38,6 +38,8 @@ pub struct Outbox {
     cv: Condvar,
     closed: AtomicBool,
     bytes: AtomicUsize,
+    /// 大流量限速（字节/秒，0 = 不限）。蓝牙控制器同时连着键鼠/耳机时要让路。
+    rate: AtomicUsize,
     /// 写线程已退出（用于断开时等积压写完）
     done: Mutex<bool>,
     done_cv: Condvar,
@@ -54,6 +56,7 @@ impl Outbox {
             cv: Condvar::new(),
             closed: AtomicBool::new(false),
             bytes: AtomicUsize::new(0),
+            rate: AtomicUsize::new(0),
             done: Mutex::new(false),
             done_cv: Condvar::new(),
         }
@@ -72,6 +75,18 @@ impl Outbox {
             q.push_back(bytes);
         }
         self.cv.notify_one();
+    }
+
+    pub fn set_rate(&self, bps: u64) {
+        self.rate.store(bps as usize, Ordering::Relaxed);
+    }
+
+    fn rate(&self) -> usize {
+        self.rate.load(Ordering::Relaxed)
+    }
+
+    fn has_hi(&self) -> bool {
+        self.hi.lock().map(|q| !q.is_empty()).unwrap_or(false)
     }
 
     fn push_hi(&self, bytes: Vec<u8>) {
@@ -149,7 +164,14 @@ impl Outbox {
 
 fn spawn_writer(link: SharedLink, outbox: Arc<Outbox>) {
     std::thread::spawn(move || {
+        // 令牌桶：只约束文件块与代理数据，输入/控制帧不受影响。
+        // 用「随时间连续补充的令牌」而不是「每秒清零的窗口」——窗口式限速
+        // 在跨过阈值的那一秒会多发一整块，实测 128 KB/s 会跑到 145 KB/s。
+        let mut tokens = 0f64;
+        let mut last_refill = Instant::now();
+        let mut last_limit = 0usize;
         while let Some(bytes) = outbox.pop() {
+            let bulk = matches!(bytes.first(), Some(0x22) | Some(0x51));
             // 蓝牙发送缓冲满时 writeSync 会返回临时错误（例如 0xe00002e7），
             // 这时不能直接判死连接，重试即可。连续失败约 1 秒才认定链路断了。
             let mut fails = 0u32;
@@ -179,6 +201,37 @@ fn spawn_writer(link: SharedLink, outbox: Arc<Outbox>) {
                         let _ = guard.close();
                         outbox.mark_done();
                         return;
+                    }
+                }
+            }
+
+            if bulk {
+                let limit = outbox.rate();
+                if limit > 0 {
+                    if limit != last_limit {
+                        last_limit = limit;
+                        tokens = limit as f64;
+                        last_refill = Instant::now();
+                    }
+                    let need = bytes.len() as f64;
+                    loop {
+                        let now = Instant::now();
+                        let dt = now.duration_since(last_refill).as_secs_f64();
+                        tokens = (tokens + dt * limit as f64).min(limit as f64);
+                        last_refill = now;
+                        if tokens >= need {
+                            tokens -= need;
+                            break;
+                        }
+                        // 差多少就精确睡多少（单次最多 20ms，便于输入插队）。
+                        let wait = ((need - tokens) / limit as f64).clamp(0.002, 0.02);
+                        std::thread::sleep(Duration::from_secs_f64(wait));
+                        if outbox.has_hi() {
+                            // 有输入事件在等，先让它走；这一块的令牌照扣，
+                            // 下次会自然慢下来，不会因为插队而超发。
+                            tokens -= need;
+                            break;
+                        }
                     }
                 }
             }
@@ -239,6 +292,8 @@ struct Incoming {
 
 pub struct Session {
     pub link: Option<SharedLink>,
+    /// 本次连接里是否已经为了让出焦点而最小化过自己的窗口。
+    pub yielded_focus: bool,
     pub peer: Option<RemoteDevice>,
     pub nickname: String,
     pub platform: &'static str,
@@ -246,6 +301,12 @@ pub struct Session {
     pub sync_enabled: bool,
     pub sync_dir: String,
     pub sync_side: String,
+    /// 本机还连着几个别的蓝牙设备；对端报过来的那份在 peer_others。
+    pub own_others: u32,
+    pub peer_others: u32,
+    /// 本机手选的限速：0 = 自动，1 = 不限，>1 = 字节/秒。
+    pub own_rate: u64,
+    pub peer_rate: u64,
     incoming: HashMap<String, Incoming>,
     outbox: Arc<Outbox>,
     /// 接收方重传请求时记录期望偏移（预留）
@@ -258,6 +319,7 @@ impl Session {
         let _ = fs::create_dir_all(&download_dir);
         Self {
             link: None,
+            yielded_focus: false,
             peer: None,
             nickname: String::from("BlueLink 用户"),
             platform,
@@ -265,6 +327,10 @@ impl Session {
             sync_enabled: false,
             sync_dir: String::from("out"),
             sync_side: String::from("right"),
+            own_others: 0,
+            peer_others: 0,
+            own_rate: 0,
+            peer_rate: 0,
             incoming: HashMap::new(),
             outbox: Arc::new(Outbox::new()),
             expect_offset: HashMap::new(),
@@ -300,6 +366,8 @@ impl Session {
         );
         // 控制帧要能插队：取消/暂停如果排在几十兆数据后面，
         // 对端要等数据发完才收到，等于点了没反应。
+        // FileDone 不在此列：它必须老老实实排在所有数据块之后，
+        // 否则对端会在还差几块的时候就开始校验。
         if matches!(
             kind,
             FrameType::InputEvent
@@ -307,7 +375,6 @@ impl Session {
                 | FrameType::FileCancel
                 | FrameType::FilePause
                 | FrameType::FileResume
-                | FrameType::FileDone
         ) {
             self.outbox.push_hi(bytes);
         } else {
@@ -318,11 +385,17 @@ impl Session {
 
     /// 接上一条链路：换新队列并起写线程
     /// 当前发送队列积压字节数
+    /// 设置大流量限速（字节/秒，0 = 不限）。
+    pub fn set_rate(&self, bps: u64) {
+        self.outbox.set_rate(bps);
+    }
+
     pub fn backlog(&self) -> usize {
         self.outbox.bytes()
     }
 
     pub fn attach_link(&mut self, link: SharedLink) {
+        self.yielded_focus = false;
         self.outbox.close();
         let ob = Arc::new(Outbox::new());
         self.outbox = ob.clone();
@@ -441,15 +514,18 @@ impl Session {
                         // 任务已经完成/不存在时，迟到的取消帧不该把界面上的
                         //「完成」翻成「已取消」。
                         let removed = self.cancel_incoming(id);
-                        if removed {
-                            let _ = app.emit(
-                                "transfer-cancelled",
-                                serde_json::json!({ "xferId": id, "byPeer": true }),
-                            );
-                            crate::logln!("peer cancelled transfer {}", id);
-                        } else {
-                            crate::logln!("ignore stale cancel {}", id);
-                        }
+                        // 接收端删掉任务要通知界面；发送端没有 incoming，
+                        // 但它的发送循环同样必须停手，所以无论删没删都要 emit。
+                        // 已完成的任务由前端自己忽略（完成态对迟到事件免疫）。
+                        let _ = app.emit(
+                            "transfer-cancelled",
+                            serde_json::json!({ "xferId": id, "byPeer": true }),
+                        );
+                        crate::logln!(
+                            "peer cancelled transfer {} (incoming removed={})",
+                            id,
+                            removed
+                        );
                     }
                 }
             }
@@ -497,6 +573,10 @@ impl Session {
                     }
                 } else if let Ok(ev) = serde_json::from_slice::<crate::input::InputEvent>(&frame.payload) {
                     if crate::input::is_inbound() {
+                        // 注入的鼠标键盘只会进「前台窗口」。对端开始接管时，
+                        // 如果本端 BlueLink 自己正占着前台，注入就全落在它身上，
+                        // 目标应用一个字符都收不到。所以第一次收到输入事件时
+                        // 让一次位：把自己最小化，前台回到用户原本的窗口。
                         crate::input::inject(&ev);
                     }
                 }
@@ -523,11 +603,66 @@ impl Session {
                     let _ = app.emit("proxy-peer-sync", crate::proxy::hub().snapshot());
                 }
             }
+            FrameType::LinkInfo => {
+                if let Ok(l) = serde_json::from_slice::<crate::protocol::LinkInfo>(&frame.payload) {
+                    self.peer_others = l.others;
+                    self.peer_rate = l.rate;
+                    let (others, rate) = self.apply_rate();
+                    let _ = app.emit(
+                        "link-budget",
+                        serde_json::json!({ "others": others, "rate": rate }),
+                    );
+                    crate::logln!(
+                        "[link] peer reports {} other bt device(s), limiting to {}B/s",
+                        self.peer_others,
+                        rate
+                    );
+                }
+            }
             FrameType::Ping => {
                 let _ = self.send(FrameType::Pong, Vec::new());
             }
             FrameType::Pong => {}
         }
+    }
+
+    /// 按「两端中更吃紧的那一侧」算限速：任一端有蓝牙键鼠/耳机，两端都降速，
+    /// 否则发送端会全速灌满链路，把对端的 HID 挤掉。
+    /// 返回 (生效的设备数, 字节/秒)，0 表示不限速。
+    pub fn apply_rate(&mut self) -> (u32, u64) {
+        self.apply_rate_with(self.own_rate, self.peer_rate)
+    }
+
+    /// 「自动」只在本端和对端都没手选时生效。只要有一端手选，就用它的值；
+    /// 两端都手选就取较小者 —— 用户要的是「两端速度对齐」。
+    fn apply_rate_with(&mut self, own: u64, peer: u64) -> (u32, u64) {
+        let others = self.own_others.max(self.peer_others);
+        let auto: u64 = match others {
+            0 => 0,
+            1 => 110 * 1024,
+            _ => 70 * 1024,
+        };
+        let pick = |r: u64| -> Option<u64> {
+            match r {
+                0 => None,
+                1 => Some(0),
+                n => Some(n),
+            }
+        };
+        let rate = match (pick(own), pick(peer)) {
+            (None, None) => auto,
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (Some(a), Some(b)) => {
+                if a == 0 || b == 0 {
+                    0
+                } else {
+                    a.min(b)
+                }
+            }
+        };
+        self.outbox.set_rate(rate);
+        (others, rate)
     }
 
     fn begin_incoming(&mut self, app: &AppHandle, offer: FileOffer) {
@@ -612,12 +747,10 @@ impl Session {
         };
 
         let Some(inc) = self.incoming.get_mut(&meta.xfer_id) else {
-            // 这条传输已经取消（或根本没建起来）：回一个「取消」让发送端立刻停手，
-            // 否则它会把剩下的块全发完，而我们只能一块块丢掉。
-            let _ = self.send_json(
-                FrameType::FileCancel,
-                &serde_json::json!({ "xfer_id": meta.xfer_id }),
-            );
+            // 这条传输已经取消（或根本没建起来）。这里**不能**回 FileCancel：
+            // 对端取消后，发送队列里还会有若干块陆续到达，每块都回一帧取消，
+            // 发送端就会一直弹「对方取消了传输」。块直接丢掉即可。
+            crate::logln!("chunk for unknown xfer {}, dropped", meta.xfer_id);
             return;
         };
 

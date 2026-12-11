@@ -664,3 +664,32 @@ button { font-family: inherit; font-size: inherit; cursor: pointer; }
 .lstate { font-size: 11px; color: var(--text-3); white-space: nowrap; }
 .lstate.on { color: var(--ok); }
 .lstate.bad { color: var(--danger); }
+
+/* 传输页顶部的链路预算提示 */
+#linkBudget {
+  font-size: 12px;
+  color: var(--text-3);
+  padding: 2px 2px 8px;
+}
+
+.rate-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  margin-bottom: 12px;
+}
+.rate-bar label { font-size: 12px; color: var(--text-2); }
+.rate-bar select {
+  height: 28px;
+  padding: 0 8px;
+  font-size: 12px;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+  background: var(--bg);
+  color: var(--text);
+}
+.rate-bar .hint { margin: 0; font-size: 11px; }

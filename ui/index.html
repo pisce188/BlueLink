@@ -104,6 +104,17 @@
         <button class="icon-btn" id="btnClearDone">清除已完成</button>
       </header>
       <div class="page-body">
+        <div class="rate-bar">
+          <label for="rateMode">带宽保护</label>
+          <select id="rateMode">
+            <option value="0">自动（按蓝牙设备数）</option>
+            <option value="1">不限速</option>
+            <option value="131072">128 KB/s</option>
+            <option value="98304">96 KB/s</option>
+            <option value="65536">64 KB/s</option>
+          </select>
+          <span class="hint" id="linkBudget">链路检测中…</span>
+        </div>
         <div class="xfer-list full" id="xferListPage">
           <div class="empty">暂无传输任务</div>
         </div>

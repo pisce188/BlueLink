@@ -460,3 +460,9 @@ fn release_cursor() {
 fn grab_cursor() {}
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn release_cursor() {}
+
+/// macOS 专用：把键盘注入计数定期写进日志，用来判断按键有没有真的送出去。
+pub fn spawn_inject_watch() {
+    #[cfg(target_os = "macos")]
+    platform::spawn_inject_watch();
+}

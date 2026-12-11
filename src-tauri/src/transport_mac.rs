@@ -588,3 +588,30 @@ impl Transport for MacTransport {
         "macos"
     }
 }
+
+/// 当前连着的、不是对端的蓝牙设备数量（键鼠、耳机等）。
+pub fn connected_others(exclude: &str) -> usize {
+    unsafe {
+        let Ok(cls) = objc_class("IOBluetoothDevice") else {
+            return 0;
+        };
+        let arr: *mut AnyObject = msg_send![cls, connectedDevices];
+        if arr.is_null() {
+            return 0;
+        }
+        let count: usize = msg_send![arr, count];
+        let mut n = 0usize;
+        for i in 0..count {
+            let dev: *mut AnyObject = msg_send![arr, objectAtIndex: i];
+            if dev.is_null() {
+                continue;
+            }
+            let addr: *mut AnyObject = msg_send![dev, addressString];
+            let addr = nsstr_to_string(addr);
+            if !addr.is_empty() && !addr.eq_ignore_ascii_case(exclude) {
+                n += 1;
+            }
+        }
+        n
+    }
+}

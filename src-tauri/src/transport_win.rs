@@ -277,6 +277,47 @@ impl Link for WinLink {
 ///   1. 能直接拿到 `fAuthenticated`（是否已配对），前端据此决定按钮是否可点；
 ///   2. 不需要不透明的查询缓冲区，也不会把未配对设备混进来。
 /// `fIssueInquiry = 0`：只列系统已知/记住的设备，不做主动搜索，调用即返回。
+/// 当前连着的、不是对端的蓝牙设备数量（键鼠、耳机等）。
+/// 它们和我们的 RFCOMM 共享同一个控制器与 2.4GHz 时隙，连着就会抢带宽。
+pub fn connected_others(exclude: &str) -> usize {
+    unsafe {
+        let mut params: BLUETOOTH_DEVICE_SEARCH_PARAMS = std::mem::zeroed();
+        params.dwSize = std::mem::size_of::<BLUETOOTH_DEVICE_SEARCH_PARAMS>() as u32;
+        params.fReturnAuthenticated = 1;
+        params.fReturnRemembered = 1;
+        params.fReturnConnected = 1;
+        params.fReturnUnknown = 0;
+        params.fIssueInquiry = 0;
+        params.cTimeoutMultiplier = 0;
+        params.hRadio = std::ptr::null_mut();
+
+        let mut info: BLUETOOTH_DEVICE_INFO = std::mem::zeroed();
+        info.dwSize = std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32;
+
+        let find = BluetoothFindFirstDevice(&params, &mut info);
+        if find.is_null() {
+            return 0;
+        }
+        let mut n = 0usize;
+        loop {
+            if info.fConnected != 0 {
+                let address = bth_addr_string(info.Address.Anonymous.ullLong);
+                if !address.is_empty() && !address.eq_ignore_ascii_case(exclude) {
+                    n += 1;
+                }
+            }
+            let mut next: BLUETOOTH_DEVICE_INFO = std::mem::zeroed();
+            next.dwSize = std::mem::size_of::<BLUETOOTH_DEVICE_INFO>() as u32;
+            if BluetoothFindNextDevice(find, &mut next) == 0 {
+                break;
+            }
+            info = next;
+        }
+        BluetoothFindDeviceClose(find);
+        n
+    }
+}
+
 fn lookup_devices() -> io::Result<Vec<RemoteDevice>> {
     unsafe {
         let mut params: BLUETOOTH_DEVICE_SEARCH_PARAMS = std::mem::zeroed();
